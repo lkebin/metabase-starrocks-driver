@@ -1,23 +1,31 @@
 (ns metabase.driver.starrocks
   "StarRocks driver for Metabase.
-   
+
    Extends the MySQL driver with StarRocks-specific functionality:
    - Fixes the SHOW GRANTS FOR CURRENT_USER incompatibility
    - Adds proper catalog support for multi-catalog environments
    - Handles StarRocks-specific metadata queries
-   
+
    Based on Metabase's Starburst driver patterns for catalog handling."
   (:require
    [clojure.java.jdbc :as jdbc]
    [clojure.string :as str]
    [metabase.driver :as driver]
+   [metabase.driver-api.core :as driver-api]
    [metabase.driver.sql-jdbc.connection :as sql-jdbc.conn]
    [metabase.driver.sql-jdbc.execute :as sql-jdbc.execute]
    [metabase.driver.sql-jdbc.sync :as sql-jdbc.sync]
    [metabase.driver.sql.query-processor :as sql.qp]
+   [metabase.util.honey-sql-2 :as h2x]
    [metabase.util.log :as log])
   (:import
-   (java.sql Connection ResultSet)))
+   (java.sql
+    Connection
+    ResultSet
+    Connection
+    ResultSet
+    SQLFeatureNotSupportedException
+    Statement)))
 
 (set! *warn-on-reflection* true)
 
@@ -58,22 +66,22 @@
         ;; This allows us to connect and then query SHOW DATABASES to list all databases
         catalog-trimmed (when catalog (str/trim catalog))
         dbname-trimmed (when dbname (str/trim dbname))
-        
+
         db-name (cond
                   ;; Both catalog and database provided
-                  (and (not (str/blank? catalog-trimmed)) 
+                  (and (not (str/blank? catalog-trimmed))
                        (not (str/blank? dbname-trimmed)))
                   (str catalog-trimmed "." dbname-trimmed)
-                  
+
                   ;; Only catalog provided - use information_schema as connection target
                   ;; This is a system database that always exists in every catalog
                   (not (str/blank? catalog-trimmed))
                   (str catalog-trimmed ".information_schema")
-                  
+
                   ;; Fallback to default_catalog
                   :else
                   "default_catalog.information_schema")
-        
+
         ;; Base JDBC spec using MariaDB driver (MySQL compatible)
         base-spec {:classname   "org.mariadb.jdbc.Driver"
                    :subprotocol "mysql"
@@ -137,9 +145,89 @@
 ;;; |                                          Metadata / Sync                                                        |
 ;;; +----------------------------------------------------------------------------------------------------------------+
 
+;; Override identifier generation to remove database qualification
+;; This prevents queries like:  SELECT flow.user. id FROM flow.user
+;; And generates instead: SELECT user.id FROM user
+(defmethod sql.qp/->honeysql [:starrocks :field]
+  [driver [_ id-or-name {::sql.qp/keys [forced-alias] :as options} :as field-clause]]
+  ;; Get the default HoneySQL identifier from the parent implementation
+  (let [parent-honeysql ((get-method sql.qp/->honeysql [:sql :field]) driver field-clause)]
+    ;; If it's an identifier with components (database.table.column)
+    (if (and (h2x/identifier? parent-honeysql)
+             (> (count (:components parent-honeysql)) 2))
+      ;; Remove the first component (database name), keep only table. column
+      (h2x/identifier :field
+                      (-> (:components parent-honeysql)
+                          rest  ; Remove first component (database)
+                          vec))
+      ;; Otherwise return as-is
+      parent-honeysql)))
+
+;; Also handle table identifiers to remove database qualification
+(defmethod sql.qp/->honeysql [:starrocks :table-name]
+  [driver [_ id-or-name {::sql.qp/keys [source-table] :as options}]]
+  (let [parent-honeysql ((get-method sql.qp/->honeysql [:sql :table-name]) driver [nil id-or-name options])]
+    ;; If it's an identifier with database.table format
+    (if (and (h2x/identifier? parent-honeysql)
+             (> (count (:components parent-honeysql)) 1))
+      ;; Keep only the table name (last component)
+      (h2x/identifier :table
+                      (-> (:components parent-honeysql)
+                          last
+                          vector))
+      parent-honeysql)))
+
 ;; Schemas to exclude from sync
 (def ^:private excluded-schemas
   #{"information_schema" "_statistics_" "INFORMATION_SCHEMA"})
+
+(defn- execute-statement-or-prepared-statement-no-max-rows!  ^ResultSet [driver ^Statement stmt params sql]
+  (if (and (driver/database-supports? driver :jdbc/statements nil) (empty? params))
+    (sql-jdbc.execute/execute-statement! driver stmt sql)
+    (sql-jdbc.execute/execute-prepared-statement! driver stmt)))
+
+(defmethod driver/execute-reducible-query :starrocks
+  [driver {{sql :query, params :params} :native, :as outer-query} _context respond]
+  {:pre [(string? sql) (seq sql)]}
+  (let [database (driver-api/database (driver-api/metadata-provider))
+        sql      (if (get-in database [:details :include-user-id-and-hash] true)
+                   (->> (driver-api/query->remark driver outer-query)
+                        (sql-jdbc.execute/inject-remark driver sql))
+                   sql)
+        ;; 如果你希望完全不使用 setMaxRows，可以不再取 max-rows；保留也行但不会用它
+        _max-rows (driver-api/determine-query-max-rows outer-query)]
+    (sql-jdbc.execute/do-with-connection-with-options
+     driver
+     database
+     {:session-timezone (driver-api/report-timezone-id-if-supported driver database)}
+     (fn [^Connection conn]
+       (with-open [stmt          (sql-jdbc.execute/statement-or-prepared-statement
+                                  driver conn sql params (driver-api/canceled-chan))
+                   ^ResultSet rs (try
+                                   ;; 关键改动：调用不带 setMaxRows 的版本
+                                   (execute-statement-or-prepared-statement-no-max-rows!
+                                    driver stmt params sql)
+                                   (catch Throwable e
+                                     (throw (ex-info (str "Error executing query: " (ex-message e))
+                                                     {:driver driver
+                                                      :sql    (str/split-lines (driver/prettify-native-form driver sql))
+                                                      :params params
+                                                      :type   driver-api/qp.error-type.invalid-query}
+                                                     e))))]
+         (let [rsmeta           (.getMetaData rs)
+               results-metadata {:cols (sql-jdbc.execute/column-metadata driver rsmeta)}]
+           (try
+             (respond results-metadata
+                      (sql-jdbc.execute/reducible-rows driver rs rsmeta (driver-api/canceled-chan)))
+             (finally
+               ;; 保留上游的取消逻辑
+               (when-not (= :vertica driver)
+                 (try (.cancel stmt)
+                      (catch SQLFeatureNotSupportedException _
+                        (log/warnf "Statement.cancel not supported by %s" (name driver)))
+                      (catch Throwable _
+                        (log/warn "Statement cancellation failed."))))))))))))
+
 
 ;; CRITICAL: Override current-user-table-privileges to avoid SHOW GRANTS FOR CURRENT_USER
 ;; StarRocks doesn't support this MySQL syntax
@@ -160,8 +248,8 @@
 
 (defn- describe-table-sql
   "The DESCRIBE statement that will list information about the given table."
-  [_driver schema table]
-  (str "DESCRIBE `" schema "`.`" table "`"))
+  [_driver table]
+  (str "DESCRIBE `" table "`"))
 
 (defn- get-schemas
   "Gets all schemas/databases in the current catalog."
@@ -215,7 +303,7 @@
    nil
    (fn [^Connection conn]
      (with-open [stmt (.createStatement conn)]
-       (let [sql (describe-table-sql driver schema table-name)
+       (let [sql (describe-table-sql driver table-name)
              rs  (.executeQuery stmt sql)]
          {:schema schema
           :name   table-name
@@ -303,15 +391,15 @@
     (cond
       (re-find #"(?i)communications link failure" msg)
       "Unable to connect to StarRocks. Please check that the host and port are correct."
-      
+
       (re-find #"(?i)access denied" msg)
       "Access denied. Please check your username and password."
-      
+
       (re-find #"(?i)unknown database" msg)
       "Database not found. Please check the catalog and database names."
-      
+
       (re-find #"(?i)unknown catalog" msg)
       "Catalog not found. Please check the catalog name."
-      
+
       :else
       msg)))
