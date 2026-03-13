@@ -10,22 +10,37 @@
   (:require
    [clojure.java.jdbc :as jdbc]
    [clojure.string :as str]
+   [java-time.api :as t]
    [metabase.driver :as driver]
    [metabase.driver-api.core :as driver-api]
+   [metabase.driver.common.parameters :as params]
    [metabase.driver.sql-jdbc.connection :as sql-jdbc.conn]
    [metabase.driver.sql-jdbc.execute :as sql-jdbc.execute]
    [metabase.driver.sql-jdbc.sync :as sql-jdbc.sync]
+   [metabase.driver.sql.parameters.substitution :as sql.params.substitution]
    [metabase.driver.sql.query-processor :as sql.qp]
+    [metabase.driver.common.parameters.dates :as params.dates]
    [metabase.util.honey-sql-2 :as h2x]
    [metabase.util.log :as log])
   (:import
    (java.sql
     Connection
     ResultSet
-    Connection
-    ResultSet
+    ResultSetMetaData
     SQLFeatureNotSupportedException
-    Statement)))
+    Statement
+    Types)
+   (java.time
+    Instant
+    LocalDate
+    LocalDateTime
+    LocalTime
+    OffsetDateTime
+    OffsetTime
+    ZoneId
+    ZoneOffset
+    ZonedDateTime)
+   (metabase.driver.common.parameters FieldFilter)))
 
 (set! *warn-on-reflection* true)
 
@@ -149,37 +164,42 @@
 ;;; |                                          Metadata / Sync                                                        |
 ;;; +----------------------------------------------------------------------------------------------------------------+
 
-;; Override identifier generation to remove database qualification
-;; This prevents queries like:  SELECT flow.user. id FROM flow.user
-;; And generates instead: SELECT user.id FROM user
-(defmethod sql.qp/->honeysql [:starrocks :field]
-  [driver [_ id-or-name {::sql.qp/keys [forced-alias] :as options} :as field-clause]]
-  ;; Get the default HoneySQL identifier from the parent implementation
-  (let [parent-honeysql ((get-method sql.qp/->honeysql [:sql :field]) driver field-clause)]
-    ;; If it's an identifier with components (database.table.column)
-    (if (and (h2x/identifier? parent-honeysql)
-             (> (count (:components parent-honeysql)) 2))
-      ;; Remove the first component (database name), keep only table. column
-      (h2x/identifier :field
-                      (-> (:components parent-honeysql)
-                          rest  ; Remove first component (database)
-                          vec))
-      ;; Otherwise return as-is
-      parent-honeysql)))
+;; Strip schema/database qualification from ALL identifiers at the lowest level.
+;; The JDBC connection is already scoped to catalog.database, so schema prefixes are
+;; redundant and break some external catalogs (e.g., Aliyun SLS).
+;;
+;; h2x identifiers are vectors: [::h2x/identifier <type> ["schema" "table" "col"]]
+;; This override intercepts them before they get wrapped in ::typed, :cast, :date_trunc, etc.,
+;; so it catches every case (SELECT, FROM, WHERE, JOIN, temporal bucketing, coercions).
+;;
+;; For :field identifiers with 3+ components: ["schema" "table" "col"] -> ["table" "col"]
+;; For :table identifiers with 2+ components: ["schema" "table"]       -> ["table"]
+(defmethod sql.qp/->honeysql [:starrocks ::h2x/identifier]
+  [_driver [_tag identifier-type components :as identifier]]
+  (cond
+    ;; Field: strip leading schema from schema.table.column -> table.column
+    (and (= :field identifier-type)
+         (> (count components) 2))
+    [::h2x/identifier identifier-type (subvec components 1)]
 
-;; Also handle table identifiers to remove database qualification
-(defmethod sql.qp/->honeysql [:starrocks :table-name]
-  [driver [_ id-or-name {::sql.qp/keys [source-table] :as options}]]
-  (let [parent-honeysql ((get-method sql.qp/->honeysql [:sql :table-name]) driver [nil id-or-name options])]
-    ;; If it's an identifier with database.table format
-    (if (and (h2x/identifier? parent-honeysql)
-             (> (count (:components parent-honeysql)) 1))
-      ;; Keep only the table name (last component)
-      (h2x/identifier :table
-                      (-> (:components parent-honeysql)
-                          last
-                          vector))
-      parent-honeysql)))
+    ;; Table: strip leading schema from schema.table -> table
+    (and (= :table identifier-type)
+         (> (count components) 1))
+    [::h2x/identifier identifier-type (subvec components 1)]
+
+    ;; Everything else: pass through unchanged
+    :else
+    identifier))
+
+;; Override table metadata -> HoneySQL to omit the schema from the FROM clause.
+;; Metabase dispatches on :metadata/table when building FROM and JOIN sources.
+;; The default [:sql :metadata/table] builds (h2x/identifier :table schema table-name),
+;; which would then be stripped by the ::h2x/identifier override above, but we short-circuit
+;; here to avoid constructing the schema-qualified identifier in the first place.
+(defmethod sql.qp/->honeysql [:starrocks :metadata/table]
+  [driver table]
+  (let [{table-name :name} table]
+    (sql.qp/->honeysql driver (h2x/identifier :table table-name))))
 
 ;; Schemas to exclude from sync
 (def ^:private excluded-schemas
@@ -198,8 +218,8 @@
                    (->> (driver-api/query->remark driver outer-query)
                         (sql-jdbc.execute/inject-remark driver sql))
                    sql)
-        ;; 如果你希望完全不使用 setMaxRows，可以不再取 max-rows；保留也行但不会用它
         _max-rows (driver-api/determine-query-max-rows outer-query)]
+    (log/debugf "StarRocks executing SQL:\n%s\nparams: %s" sql (pr-str params))
     (sql-jdbc.execute/do-with-connection-with-options
      driver
      database
@@ -490,3 +510,234 @@
 
       :else
       msg)))
+
+;;; +----------------------------------------------------------------------------------------------------------------+
+;;; |                                  Native Query Date Filter Substitution                                          |
+;;; +----------------------------------------------------------------------------------------------------------------+
+
+;; Override how FieldFilter (template tag dimension) parameters are substituted in native queries
+;; when the field has a UNIXTime->Temporal coercion strategy (e.g., __time__ bigint → DateTime).
+;;
+;; Problem: the default :sql implementation wraps the column in FROM_UNIXTIME() and compares with
+;; datetime params:  FROM_UNIXTIME(`__time__`) >= ? AND FROM_UNIXTIME(`__time__`) < ?
+;; This prevents Aliyun SLS from pushing down the time range filter, causing it to scan only a
+;; tiny recent window instead of the full requested range.
+;;
+;; Fix: detect unix-timestamp fields and generate direct integer comparisons instead:
+;;   `__time__` >= ? AND `__time__` < ?
+;; with the datetime params converted to epoch seconds (Long) in Java before binding.
+
+(defn- unix-timestamp-coercion?
+  "Returns true if the field has a UNIXTime->Temporal coercion strategy."
+  [field]
+  (some-> (:coercion-strategy field) (isa? :Coercion/UNIXTime->Temporal)))
+
+(defn- epoch-unit-divisor
+  "Returns the divisor to convert epoch value to seconds based on the coercion strategy."
+  [coercion-strategy]
+  (cond
+    (isa? coercion-strategy :Coercion/UNIXMilliSeconds->DateTime) 1000
+    (isa? coercion-strategy :Coercion/UNIXMicroSeconds->DateTime) 1000000
+    :else                                                         1))
+
+(defn- temporal-str->epoch-seconds
+  "Parse a temporal string (ISO-8601 or date-only) to epoch seconds in the given timezone."
+  [^String s ^ZoneId zone]
+  (try
+    ;; Try full ISO-8601 with offset first (e.g., "2026-02-11T00:00:00+08:00")
+    (let [odt (OffsetDateTime/parse s)]
+      (.toEpochSecond odt))
+    (catch Exception _
+      (try
+        ;; Try LocalDateTime (e.g., "2026-02-11T00:00:00")
+        (let [ldt    (LocalDateTime/parse s)
+              ^ZoneOffset offset (.getOffset (.getRules zone) ldt)]
+          (.toEpochSecond ldt offset))
+        (catch Exception _
+          (try
+            ;; Try date-only (e.g., "2026-02-11")
+            (let [ld  (LocalDate/parse s)
+                  ldt (.atStartOfDay ld)
+                  ^ZoneOffset offset (.getOffset (.getRules zone) ldt)]
+              (.toEpochSecond ldt offset))
+            (catch Exception _
+              nil)))))))
+
+(defn- date-type?
+  "Returns true if the parameter type is a date-related type.
+   Handles both namespaced keywords like :date/all-options (namespace = \"date\")
+   and simple keywords like :date (name = \"date\")."
+  [param-type]
+  (and (keyword? param-type)
+       (or (= "date" (namespace param-type))
+           (str/starts-with? (name param-type) "date"))))
+
+(defn- build-raw-field-identifier
+  "Build the raw SQL identifier for a field (table.column) without any coercion wrapping.
+   Returns a SQL string like `table`.`column`."
+  [driver {:keys [table-id name] :as field}]
+  (let [;; Build the identifier - just use the column name, possibly with table
+        col-name name
+        ;; Get the table name if available
+        table-name (when table-id
+                     (try
+                       (:name (driver-api/table (driver-api/metadata-provider) table-id))
+                       (catch Exception _ nil)))]
+    (if table-name
+      ;; Use HoneySQL to format with proper quoting
+      (let [hsql-id (h2x/identifier :field table-name col-name)]
+        (first (sql.qp/format-honeysql driver hsql-id)))
+      ;; Just quote the column name
+      (str "`" col-name "`"))))
+
+(defmethod sql.params.substitution/->replacement-snippet-info [:starrocks FieldFilter]
+  [driver {:keys [field value] :as field-filter}]
+  (let [coercion    (:coercion-strategy field)
+        param-type  (:type value)
+        effective-t ((some-fn :effective-type :base-type) field)]
+    (log/debugf "StarRocks FieldFilter conditions: coercion=%s, unix-ts?=%s, param-type=%s, date-type?=%s, effective-t=%s, temporal?=%s"
+               coercion (unix-timestamp-coercion? field) param-type (date-type? param-type)
+               effective-t (isa? effective-t :type/Temporal))
+    (if (and (unix-timestamp-coercion? field)
+             (date-type? param-type)
+             (isa? effective-t :type/Temporal))
+      ;; Custom path: use raw column with epoch integer comparisons
+      (let [date-value   (:value value)
+            zone         (try
+                           (ZoneId/of (or (driver-api/results-timezone-id) "UTC"))
+                           (catch Exception _ (ZoneId/of "UTC")))
+            divisor      (epoch-unit-divisor coercion)
+            ;; Parse date range
+            range-map    (params.dates/date-str->datetime-range date-value effective-t)
+            start-str    (:start range-map)
+            end-str      (:end range-map)
+            ;; Convert to epoch
+            start-epoch  (when start-str
+                           (some-> (temporal-str->epoch-seconds start-str zone) (* divisor)))
+            end-epoch    (when end-str
+                           (some-> (temporal-str->epoch-seconds end-str zone) (* divisor)))
+            ;; Build raw column SQL
+            raw-col      (build-raw-field-identifier driver field)
+            ;; Build snippets
+            start-clause (when start-epoch
+                           (format "%s >= ?" raw-col))
+            end-clause   (when end-epoch
+                           (format "%s < ?" raw-col))]
+        (log/debugf "StarRocks FieldFilter: unix-ts field %s, range %s -> epoch [%s, %s), raw-col: %s"
+                   (:name field) date-value start-epoch end-epoch raw-col)
+        {:replacement-snippet     (str/join " AND " (remove nil? [start-clause end-clause]))
+         :prepared-statement-args (into [] (remove nil? [start-epoch end-epoch]))})
+      ;; Default path: delegate to parent :sql implementation
+      ((get-method sql.params.substitution/->replacement-snippet-info [:sql FieldFilter])
+       driver field-filter))))
+
+;;; +----------------------------------------------------------------------------------------------------------------+
+;;; |                                          Parameter Binding                                                      |
+;;; +----------------------------------------------------------------------------------------------------------------+
+
+;; Set session timezone so StarRocks interprets timezone-naive datetime values correctly.
+(defmethod sql-jdbc.execute/set-timezone-sql :starrocks [_]
+  "SET time_zone = %s;")
+
+;; StarRocks has no TIMESTAMP WITH TIMEZONE type — its datetime/timestamp are timezone-naive.
+;; The default set-parameter sends OffsetDateTime via .setObject(ps, i, val, TIMESTAMP_WITH_TIMEZONE)
+;; which the MariaDB JDBC driver serializes in a format StarRocks rejects:
+;;   "Value cannot be cast to timestamp: 2026-02-11 00:00:00.000000"
+;;
+;; Fix: convert OffsetDateTime -> LocalDateTime in the report timezone, then redispatch.
+;; The default handler for LocalDateTime uses Types/TIMESTAMP which MariaDB sends as a simple
+;; "2026-02-11 00:00:00" string that StarRocks accepts.
+
+(defmethod sql-jdbc.execute/set-parameter [:starrocks OffsetDateTime]
+  [driver ^java.sql.PreparedStatement ps ^Integer i t]
+  (let [zone   (t/zone-id (driver-api/results-timezone-id))
+        offset (.. zone getRules (getOffset (t/instant t)))
+        ldt    (t/local-date-time (t/with-offset-same-instant t offset))]
+    (log/debugf "StarRocks set-parameter [%d] OffsetDateTime %s -> LocalDateTime %s (zone: %s)" i t ldt zone)
+    (sql-jdbc.execute/set-parameter driver ps i ldt)))
+
+(defmethod sql-jdbc.execute/set-parameter [:starrocks ZonedDateTime]
+  [driver ps i t]
+  (sql-jdbc.execute/set-parameter driver ps i (t/offset-date-time t)))
+
+(defmethod sql-jdbc.execute/set-parameter [:starrocks OffsetTime]
+  [driver ps i t]
+  (sql-jdbc.execute/set-parameter driver ps i
+    (t/local-time (t/with-offset-same-instant t (t/zone-offset 0)))))
+
+;;; +----------------------------------------------------------------------------------------------------------------+
+;;; |                                          Result Reading                                                         |
+;;; +----------------------------------------------------------------------------------------------------------------+
+
+;; Override how result columns are read from the JDBC ResultSet.
+;; Some external catalogs (e.g. Aliyun SLS) report columns as TIMESTAMP/DATETIME in JDBC
+;; metadata but the actual wire value is a bare integer (unix epoch seconds). The MariaDB
+;; JDBC driver's typed getObject(i, LocalDateTime.class) cannot parse these, producing:
+;;   "1 cannot be parse as LocalDateTime. time must have yyyy-MM-dd HH:mm:ss[.S] format"
+;;
+;; Strategy: try the typed read first; on failure read the raw Object and convert.
+
+(defn- read-column-as-local-date-time
+  "Build a thunk that reads column `i` from `rs` as a LocalDateTime, falling back to raw
+   Object conversion when the MariaDB driver's typed read fails."
+  ^clojure.lang.IFn [^ResultSet rs ^Integer i]
+  (fn read-timestamp []
+    (try
+      (.getObject rs i LocalDateTime)
+      (catch Throwable _
+        (when-let [v (.getObject rs i)]
+          (condp instance? v
+            LocalDateTime  v
+            java.sql.Timestamp (.toLocalDateTime ^java.sql.Timestamp v)
+            Number         (LocalDateTime/ofInstant
+                            (Instant/ofEpochSecond (.longValue ^Number v))
+                            ZoneOffset/UTC)
+            String         (try
+                             (LocalDateTime/parse ^String v)
+                             (catch Throwable _
+                               v))
+            v))))))
+
+(defmethod sql-jdbc.execute/read-column-thunk [:starrocks Types/TIMESTAMP]
+  [_driver ^ResultSet rs ^ResultSetMetaData _rsmeta ^Integer i]
+  (read-column-as-local-date-time rs i))
+
+(defmethod sql-jdbc.execute/read-column-thunk [:starrocks Types/TIMESTAMP_WITH_TIMEZONE]
+  [_driver ^ResultSet rs ^ResultSetMetaData _rsmeta ^Integer i]
+  (read-column-as-local-date-time rs i))
+
+(defmethod sql-jdbc.execute/read-column-thunk [:starrocks Types/DATE]
+  [_driver ^ResultSet rs ^ResultSetMetaData _rsmeta ^Integer i]
+  (fn read-date []
+    (try
+      (.getObject rs i LocalDate)
+      (catch Throwable _
+        (when-let [v (.getObject rs i)]
+          (condp instance? v
+            LocalDate      v
+            java.sql.Date  (.toLocalDate ^java.sql.Date v)
+            Number         (.toLocalDate
+                            (LocalDateTime/ofInstant
+                              (Instant/ofEpochSecond (.longValue ^Number v))
+                              ZoneOffset/UTC))
+            String         (try
+                             (LocalDate/parse ^String v)
+                             (catch Throwable _
+                               v))
+            v))))))
+
+(defmethod sql-jdbc.execute/read-column-thunk [:starrocks Types/TIME]
+  [_driver ^ResultSet rs ^ResultSetMetaData _rsmeta ^Integer i]
+  (fn read-time []
+    (try
+      (.getObject rs i LocalTime)
+      (catch Throwable _
+        (when-let [v (.getObject rs i)]
+          (condp instance? v
+            LocalTime      v
+            java.sql.Time  (.toLocalTime ^java.sql.Time v)
+            String         (try
+                             (LocalTime/parse ^String v)
+                             (catch Throwable _
+                               v))
+            v))))))
